@@ -1771,3 +1771,29 @@ fn throw_polymorphic_exhaustive_multi_constructor_match() {
                  (Unauthorized "access denied"))))"#,
     );
 }
+
+#[test]
+fn apply_subst_respects_mu_binder() {
+    use crate::ast::*;
+    use crate::env::{apply_subst, single_subst};
+    // μa. (-> a b): `a` is bound by the μ, so only `b` is substituted.
+    let t = type_rec("a", type_arrow(vec![type_var("a")], type_var("b")));
+    let mut subst = single_subst("a", type_const("Int"));
+    subst.insert("b".to_string(), type_const("String"));
+    assert_eq!(
+        apply_subst(&subst, &t),
+        type_rec("a", type_arrow(vec![type_var("a")], type_const("String")))
+    );
+    // Shadowing ends at the binder: `a` outside the μ is substituted.
+    let pair = type_app(type_const("Pair"), vec![t.clone(), type_var("a")]);
+    assert_eq!(
+        apply_subst(&subst, &pair),
+        type_app(
+            type_const("Pair"),
+            vec![
+                type_rec("a", type_arrow(vec![type_var("a")], type_const("String"))),
+                type_const("Int"),
+            ],
+        )
+    );
+}

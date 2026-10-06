@@ -5545,6 +5545,71 @@ fn http_server_post_with_body() {
     assert_eq!(lines[1], "body=request body here");
 }
 
+/// Closing the server right after responding must not cut off the response:
+/// the program ends, and teardown has to let hyper flush it first. A large
+/// body makes the write take long enough to expose the race deterministically.
+#[test]
+fn http_server_close_after_respond_flushes_response() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failed");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let code = format!(
+        r#"
+(import "std:http" as http)
+
+(let ((server (http/serve! {port})))
+  (match (http/accept server)
+    ((Some (HttpRequest _ _ _ _ conn))
+      (begin
+        (http/respond-text! conn 200 (list) (string-repeat "x" 4000000))
+        (http/close-server server)))
+    (None (http/close-server server))))
+"#,
+    );
+
+    let handle = std::thread::spawn(move || eval_modules_with_output(&code, "dummy.mar"));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let body_len = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use http_body_util::BodyExt;
+            let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+                .await
+                .expect("connect failed");
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .expect("handshake failed");
+            tokio::spawn(async move {
+                conn.await.ok();
+            });
+            let req = hyper::Request::builder()
+                .uri("/")
+                .header("Host", format!("127.0.0.1:{}", port))
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap();
+            let resp = sender.send_request(req).await.expect("request failed");
+            // Read slowly so the server is still writing when the program ends.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            resp.into_body()
+                .collect()
+                .await
+                .expect("body read failed")
+                .to_bytes()
+                .len()
+        })
+    })
+    .join()
+    .expect("client thread panicked");
+
+    assert_eq!(body_len, 4_000_000, "response body was truncated");
+    let (result, _) = handle.join().expect("server thread panicked");
+    assert!(result.is_ok(), "http server failed: {:?}", result);
+}
+
 #[test]
 fn http_server_multiple_requests() {
     // Accept 2 requests from Marlang HTTP client fibers, then shut down.

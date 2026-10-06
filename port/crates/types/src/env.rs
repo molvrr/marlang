@@ -27,16 +27,28 @@ const APPLY_SUBST_MAX_NODES: usize = 2_000;
 
 pub fn apply_subst(subst: &Substitution, t: &Type) -> Type {
     let mut budget = APPLY_SUBST_MAX_NODES;
-    apply_subst_counted(subst, t, &mut budget)
+    apply_subst_counted(subst, t, &mut budget, &mut Vec::new())
 }
 
-fn apply_subst_counted(subst: &Substitution, t: &Type, budget: &mut usize) -> Type {
+/// `bound` holds the variables bound by enclosing `μ` binders: they shadow
+/// any entry in `subst` with the same name. Tracking them here (rather than
+/// cloning `subst` without the binder at every `Rec` node) keeps substitution
+/// over recursive types linear instead of deep-cloning the whole map per node.
+fn apply_subst_counted(
+    subst: &Substitution,
+    t: &Type,
+    budget: &mut usize,
+    bound: &mut Vec<String>,
+) -> Type {
     if *budget == 0 {
         return t.clone();
     }
     *budget -= 1;
     match t {
-        Type::Var(_) => {
+        Type::Var(name) => {
+            if bound.contains(name) {
+                return t.clone();
+            }
             // Chase Var → Var chains to find the terminal binding, then
             // structurally walk the resolved type.
             let resolved = chase_subst(subst, t);
@@ -45,15 +57,15 @@ fn apply_subst_counted(subst: &Substitution, t: &Type, budget: &mut usize) -> Ty
             } else if let Type::Var(_) = resolved {
                 resolved.clone()
             } else {
-                apply_subst_counted(subst, resolved, budget)
+                apply_subst_counted(subst, resolved, budget, bound)
             }
         }
         Type::Const(_) => t.clone(),
         Type::App { constructor, args } => Type::App {
-            constructor: Box::new(apply_subst_counted(subst, constructor, budget)),
+            constructor: Box::new(apply_subst_counted(subst, constructor, budget, bound)),
             args: args
                 .iter()
-                .map(|a| apply_subst_counted(subst, a, budget))
+                .map(|a| apply_subst_counted(subst, a, budget, bound))
                 .collect(),
         },
         Type::Arrow {
@@ -64,22 +76,23 @@ fn apply_subst_counted(subst: &Substitution, t: &Type, budget: &mut usize) -> Ty
         } => Type::Arrow {
             params: params
                 .iter()
-                .map(|p| apply_subst_counted(subst, p, budget))
+                .map(|p| apply_subst_counted(subst, p, budget, bound))
                 .collect(),
             rest: rest
                 .as_ref()
-                .map(|r| Box::new(apply_subst_counted(subst, r, budget))),
+                .map(|r| Box::new(apply_subst_counted(subst, r, budget, bound))),
             effects: effects
                 .as_ref()
                 .map(|row| apply_effect_row_subst_via_type_subst(subst, row)),
-            result: Box::new(apply_subst_counted(subst, result, budget)),
+            result: Box::new(apply_subst_counted(subst, result, budget, bound)),
         },
         Type::Rec { var, body } => {
-            let mut filtered = subst.clone();
-            filtered.remove(var);
+            bound.push(var.clone());
+            let body = apply_subst_counted(subst, body, budget, bound);
+            bound.pop();
             Type::Rec {
                 var: var.clone(),
-                body: Box::new(apply_subst_counted(&filtered, body, budget)),
+                body: Box::new(body),
             }
         }
         Type::EffectRowRef(row) => {

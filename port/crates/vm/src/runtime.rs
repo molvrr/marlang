@@ -329,6 +329,14 @@ struct SharedState {
     http_server_owners: Mutex<HashMap<u64, usize>>,
     http_connections: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<HttpResponseAction>>>>,
     active_http_servers: AtomicUsize,
+    /// Flipped to `true` when the runtime is torn down: every HTTP accept loop
+    /// stops and gracefully shuts down its connections.
+    http_shutdown: tokio::sync::watch::Sender<bool>,
+    /// Drop guard for HTTP accept loops and connection tasks. Each task holds a
+    /// clone; teardown takes this one and waits until the paired receiver sees
+    /// every clone dropped, so in-flight responses are flushed before the tokio
+    /// runtime (and with it, all spawned tasks) is dropped.
+    http_task_guard: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
 
     // Worker thread readiness flag — fibers are only distributed to workers
     // after this is set. Prevents sending fibers to unread channels during init.
@@ -1923,6 +1931,11 @@ fn handle_effect(
 
             let sender = shared.scheduler_senders[sched.id].clone();
             let http_conns = shared.http_connections.clone();
+            let mut runtime_shutdown_rx = shared.http_shutdown.subscribe();
+            // Tells this server's connections to shut down gracefully once the
+            // accept loop stops (server closed or runtime torn down).
+            let (conn_shutdown_tx, conn_shutdown_rx) = tokio::sync::watch::channel(());
+            let task_guard = shared.http_task_guard.lock().unwrap().clone();
             // WS ownership is tracked via WsReady messages, but the async upgrade
             // task needs somewhere to record it immediately. Use a dummy Arc<Mutex>
             // — the real ownership is set when WsReady is processed by the scheduler.
@@ -1931,6 +1944,7 @@ fn handle_effect(
 
             // Spawn background accept loop
             shared.tokio_handle.spawn(async move {
+                let _task_guard = task_guard;
                 loop {
                     tokio::select! {
                         result = listener.accept() => {
@@ -1940,13 +1954,16 @@ fn handle_effect(
                                     let http_conns = http_conns.clone();
                                     let conn_id_counter = conn_id_counter.clone();
                                     let ws_owners_async = ws_owners_async.clone();
+                                    let mut conn_shutdown_rx = conn_shutdown_rx.clone();
+                                    let task_guard = _task_guard.clone();
                                     tokio::spawn(async move {
+                                        let _task_guard = task_guard;
                                         let io = hyper_util::rt::TokioIo::new(stream);
                                         let sender = sender.clone();
                                         let http_conns = http_conns.clone();
                                         let conn_id_counter = conn_id_counter.clone();
                                         let ws_owners_async = ws_owners_async.clone();
-                                        let _ = hyper::server::conn::http1::Builder::new()
+                                        let conn = hyper::server::conn::http1::Builder::new()
                                             .serve_connection(
                                                 io,
                                                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -1961,18 +1978,27 @@ fn handle_effect(
                                                     }
                                                 }),
                                             )
-                                            .with_upgrades()
-                                            .await;
+                                            .with_upgrades();
+                                        tokio::pin!(conn);
+                                        tokio::select! {
+                                            _ = conn.as_mut() => {}
+                                            // Sender dropped: the accept loop has stopped.
+                                            _ = conn_shutdown_rx.changed() => {
+                                                // Finish the in-flight request (if any), then close.
+                                                conn.as_mut().graceful_shutdown();
+                                                let _ = conn.await;
+                                            }
+                                        }
                                     });
                                 }
                                 Err(_) => break,
                             }
                         }
-                        _ = &mut shutdown_rx => {
-                            break;
-                        }
+                        _ = &mut shutdown_rx => break,
+                        _ = runtime_shutdown_rx.wait_for(|stop| *stop) => break,
                     }
                 }
+                drop(conn_shutdown_tx);
             });
 
             // Create server state
@@ -2112,6 +2138,10 @@ fn handle_effect(
                         resume_value: make_none(),
                         pid: wait_pid,
                     });
+                }
+                // Requests that were queued but never accepted won't be answered.
+                for request in &server_state.request_queue {
+                    http_drop_responder(shared, request);
                 }
             }
 
@@ -3689,7 +3719,12 @@ fn ws_handle_op(sched: &mut PerScheduler, shared: &SharedState, op: WsOp) {
     }
 }
 
-fn http_handle_accepted(sched: &mut PerScheduler, server_id: u64, request: Value) {
+fn http_handle_accepted(
+    sched: &mut PerScheduler,
+    shared: &SharedState,
+    server_id: u64,
+    request: Value,
+) {
     if let Some(server_state) = sched.http_servers.get_mut(&server_id) {
         if let Some((wait_pid, wait_cont)) = server_state.waiting_accept.take() {
             // A fiber is waiting for http-accept — deliver immediately
@@ -3702,10 +3737,24 @@ fn http_handle_accepted(sched: &mut PerScheduler, server_id: u64, request: Value
             // No fiber waiting — queue the request
             server_state.request_queue.push_back(request);
         }
+    } else {
+        // Server closed before the request was delivered: nobody will respond.
+        http_drop_responder(shared, &request);
     }
-    // If server_state is gone (server closed), the request is dropped.
-    // The oneshot sender in http_connections will also be dropped eventually,
-    // causing the hyper service to receive an error and close the connection.
+}
+
+/// Drop the responder of an `HttpRequest` that will never be answered, so the
+/// hyper service replies with an error instead of waiting forever.
+fn http_drop_responder(shared: &SharedState, request: &Value) {
+    if let Some(VMObject::AdtValue { fields, .. }) = request.as_object()
+        && let Some(VMObject::Port(connection_id)) = fields.get(4).and_then(|f| f.as_object())
+    {
+        shared
+            .http_connections
+            .lock()
+            .unwrap()
+            .remove(connection_id);
+    }
 }
 
 fn pick_scheduler(sched: &mut PerScheduler, shared: &SharedState) -> usize {
@@ -3857,7 +3906,7 @@ fn process_single_message(
             }
         }
         SchedulerMessage::HttpAccepted { server_id, request } => {
-            http_handle_accepted(sched, server_id, request);
+            http_handle_accepted(sched, shared, server_id, request);
         }
         SchedulerMessage::WsReady { ws_id, write_tx } => {
             // Register WS connection and wake the fiber that called ws-upgrade
@@ -4097,6 +4146,8 @@ pub struct Scheduler {
     shared: Arc<SharedState>,
     local: PerScheduler,
     tokio_rt: tokio::runtime::Runtime,
+    /// Receiver paired with `SharedState::http_task_guard`; see `Drop for Scheduler`.
+    http_tasks_done: Option<tokio::sync::mpsc::Receiver<()>>,
     /// Receivers for worker threads (consumed on first `execute_main` call).
     worker_receivers: Option<Vec<Receiver<SchedulerMessage>>>,
     /// Work-stealing deque workers for worker threads (consumed on first `execute_main`).
@@ -4109,6 +4160,34 @@ pub struct Scheduler {
     workers_spawned: bool,
     /// Persistent main fiber PID (0), reused across all `execute_main` calls.
     main_pid: FiberId,
+}
+
+/// How long teardown waits for in-flight HTTP responses to be flushed.
+const HTTP_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Drop for Scheduler {
+    /// Dropping the tokio runtime aborts every spawned task, which would cut off
+    /// HTTP responses that were handed to hyper but not yet written (e.g. a
+    /// program that responds and then closes its server). Shut HTTP down
+    /// gracefully first.
+    fn drop(&mut self) {
+        let Some(mut tasks_done) = self.http_tasks_done.take() else {
+            return;
+        };
+        // The program is over: requests that were never answered won't be.
+        if let Ok(mut conns) = self.shared.http_connections.lock() {
+            conns.clear();
+        }
+        self.shared.http_shutdown.send_replace(true);
+        if let Ok(mut guard) = self.shared.http_task_guard.lock() {
+            guard.take();
+        }
+        // `recv` yields `None` once every accept loop and connection task has
+        // dropped its guard.
+        self.tokio_rt.block_on(async {
+            let _ = tokio::time::timeout(HTTP_SHUTDOWN_GRACE, tasks_done.recv()).await;
+        });
+    }
 }
 
 impl Scheduler {
@@ -4145,6 +4224,8 @@ impl Scheduler {
         // Transfer captured_output to shared state
         let captured = vm.captured_output.take();
 
+        let (http_task_guard, http_tasks_done) = tokio::sync::mpsc::channel::<()>(1);
+
         let shared = Arc::new(SharedState {
             next_pid: AtomicU64::new(1), // 0 reserved for first main fiber
             alive: Mutex::new(HashSet::new()),
@@ -4169,6 +4250,8 @@ impl Scheduler {
             http_server_owners: Mutex::new(HashMap::new()),
             http_connections: Arc::new(Mutex::new(HashMap::new())),
             active_http_servers: AtomicUsize::new(0),
+            http_shutdown: tokio::sync::watch::Sender::new(false),
+            http_task_guard: Mutex::new(Some(http_task_guard)),
             workers_ready: AtomicBool::new(false),
             ws_owners: Mutex::new(HashMap::new()),
         });
@@ -4219,6 +4302,7 @@ impl Scheduler {
             shared,
             local,
             tokio_rt,
+            http_tasks_done: Some(http_tasks_done),
             worker_receivers: Some(receivers),
             worker_deque_workers: Some(workers),
             all_stealers,
