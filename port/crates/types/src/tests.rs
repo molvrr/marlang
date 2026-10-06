@@ -424,6 +424,34 @@ fn variable_pattern_covers_all_should_pass() {
 }
 
 #[test]
+fn bool_literal_patterns_are_exhaustive() {
+    check_ok("(define f (lambda (b) (match b (#t 1) (#f 0))))");
+    check_ok(
+        "(define f (lambda (p) (match p ((MkPair #t _) 1) ((MkPair #f #t) 2) ((MkPair _ #f) 3))))",
+    );
+}
+
+#[test]
+fn missing_bool_literal_should_fail() {
+    let err = check_err("(define f (lambda (b) (match b (#t 1))))");
+    assert!(err.contains("Non-exhaustive"), "error was: {}", err);
+    assert!(err.contains("#f"), "error was: {}", err);
+
+    let err = check_err("(define f (lambda (p) (match p ((MkPair #t #t) 1) ((MkPair #f _) 2))))");
+    assert!(err.contains("(MkPair #t #f)"), "error was: {}", err);
+}
+
+#[test]
+fn bool_literal_pattern_does_not_bind() {
+    let err = check_err("(define f (lambda (b) (match b (#t #t) (#f 1))))");
+    assert!(
+        err.contains("Bool") && err.contains("Int"),
+        "error was: {}",
+        err
+    );
+}
+
+#[test]
 fn missing_nil_constructor_in_list_should_fail() {
     let err = check_err(
         "(data (List a) Nil (Cons a (List a)))

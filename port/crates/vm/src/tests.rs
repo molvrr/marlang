@@ -421,6 +421,22 @@ fn match_literal() {
 }
 
 #[test]
+fn match_bool_literal() {
+    assert_eq!(
+        eval_to_string("(let ((x #f)) (match x (#t \"a\") (#f \"b\")))"),
+        "\"b\""
+    );
+    assert_eq!(
+        eval_to_string("(let ((x #t)) (match x (#f \"b\") (#t \"a\")))"),
+        "\"a\""
+    );
+    assert_eq!(
+        eval_to_string("(match (MkPair #t #f) ((MkPair #t #t) 1) ((MkPair #t #f) 2) (_ 3))"),
+        "2"
+    );
+}
+
+#[test]
 fn match_nullary_constructor() {
     let (chunk, _) =
         compile_source("(begin (data Option (Some a) None) (match None (None 1) (_ 0)))");

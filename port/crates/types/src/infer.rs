@@ -779,6 +779,9 @@ fn parse_pattern(expr: &Expr, env: &TypeEnv, interner: &Interner) -> Result<Patt
             if name == "_" {
                 return Ok(Pattern::Wildcard);
             }
+            if name == "#t" || name == "#f" {
+                return Ok(Pattern::Literal(LiteralPattern::Bool(name == "#t")));
+            }
             // Check if it's a constructor
             if let Some((_, ctor)) = lookup_constructor(env, name)
                 && ctor.params.is_empty()

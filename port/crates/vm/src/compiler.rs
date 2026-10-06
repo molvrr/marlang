@@ -1149,6 +1149,24 @@ impl<'a> Compiler<'a> {
                 Ok(vec![])
             }
 
+            // Boolean literal #t / #f
+            Expr::Atom(LispValue::Symbol(sym), _)
+                if *sym == self.known_symbols.hash_t || *sym == self.known_symbols.hash_f =>
+            {
+                self.emit(Op::Dup, line);
+                self.emit_constant(
+                    ConstantValue::Boolean(*sym == self.known_symbols.hash_t),
+                    line,
+                );
+                self.emit(Op::Eq, line);
+                let idx = self.emit_jump(Op::JumpIfFalse, line);
+                self.emit(Op::Pop, line);
+                Ok(vec![FailPatch {
+                    idx,
+                    kind: FailPatchKind::Jump,
+                }])
+            }
+
             // Variable or nullary constructor
             Expr::Atom(LispValue::Symbol(sym), _) => {
                 if self.is_known_constructor(*sym) {

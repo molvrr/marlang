@@ -7,7 +7,7 @@
 //! covered by at least one existing arm. When the match is not exhaustive,
 //! we construct *witness* patterns showing example uncovered values.
 
-use crate::ast::{Constructor, DataType, Pattern, Type};
+use crate::ast::{Constructor, DataType, LiteralPattern, Pattern, Type};
 use crate::env::{TypeEnv, lookup_constructor, lookup_data_type};
 
 /// A row in the pattern matrix — one pattern per column.
@@ -191,6 +191,40 @@ fn is_useful(
                         }
                     }
                 }
+            } else if let Some(all_lits) = finite_literals_of_type(col_type) {
+                // Finite primitive type (Bool) — treat each literal value as a
+                // nullary constructor.
+                let head_lits = collect_head_literals(matrix);
+                let rest_test: PatternRow = test_row[col + 1..].to_vec();
+                let rest_col_types = col_types[col + 1..].to_vec();
+
+                if all_lits.iter().all(|l| head_lits.contains(l)) {
+                    for lit in &all_lits {
+                        let spec_matrix = specialize_literal(matrix, lit);
+                        if let Useful::Yes(sub_witness) =
+                            is_useful(env, &spec_matrix, &rest_test, &rest_col_types)
+                        {
+                            let mut witness = vec![Pattern::Literal(lit.clone())];
+                            witness.extend(sub_witness);
+                            return Useful::Yes(witness);
+                        }
+                    }
+                    Useful::No
+                } else {
+                    let default_mat = default_matrix(matrix);
+                    match is_useful(env, &default_mat, &rest_test, &rest_col_types) {
+                        Useful::No => Useful::No,
+                        Useful::Yes(sub_witness) => {
+                            let missing = all_lits
+                                .into_iter()
+                                .find(|l| !head_lits.contains(l))
+                                .unwrap();
+                            let mut witness = vec![Pattern::Literal(missing)];
+                            witness.extend(sub_witness);
+                            Useful::Yes(witness)
+                        }
+                    }
+                }
             } else {
                 // Not an ADT type (e.g. Int, String, etc.) — use default matrix.
                 // These types have infinitely many values, so we can't be
@@ -215,31 +249,62 @@ fn is_useful(
         }
 
         // ── Literal pattern ────────────────────────────────────────────
-        Pattern::Literal(_) => {
-            // Literals have infinitely many values — we can't enumerate them.
-            // Treat like a constructor with no sub-patterns but that doesn't
-            // complete the type. Use the default matrix approach.
-            // The literal itself is "useful" if it's not already present, but
-            // for exhaustiveness checking of the overall match, we defer to
-            // default matrix logic — literals never make a match exhaustive
-            // on their own (you always need a wildcard/variable catch-all).
-            let default_mat = default_matrix(matrix);
+        Pattern::Literal(lit) => {
+            // A literal behaves like a nullary constructor: keep rows whose
+            // head is the same literal or a wildcard/variable.
+            let spec_matrix = specialize_literal(matrix, lit);
+            let spec_test: PatternRow = test_row[col + 1..].to_vec();
+            let spec_col_types = col_types[col + 1..].to_vec();
 
-            let mut default_test: PatternRow = Vec::new();
-            default_test.extend_from_slice(&test_row[col + 1..]);
-
-            let default_col_types = col_types[col + 1..].to_vec();
-
-            match is_useful(env, &default_mat, &default_test, &default_col_types) {
+            match is_useful(env, &spec_matrix, &spec_test, &spec_col_types) {
                 Useful::No => Useful::No,
                 Useful::Yes(sub_witness) => {
-                    let mut witness = vec![Pattern::Wildcard];
+                    let mut witness = vec![Pattern::Literal(lit.clone())];
                     witness.extend(sub_witness);
                     Useful::Yes(witness)
                 }
             }
         }
     }
+}
+
+/// The complete set of literal values of a finitely-inhabited primitive type,
+/// or `None` if the type has infinitely many values (Int, String, ...).
+fn finite_literals_of_type(ty: &Type) -> Option<Vec<LiteralPattern>> {
+    match ty {
+        Type::Const(name) if name == "Bool" => Some(vec![
+            LiteralPattern::Bool(true),
+            LiteralPattern::Bool(false),
+        ]),
+        _ => None,
+    }
+}
+
+/// Specialize the matrix by literal `lit`: keep rows whose head is the same
+/// literal (dropping the column) or a wildcard/variable.
+fn specialize_literal(matrix: &PatternMatrix, lit: &LiteralPattern) -> PatternMatrix {
+    matrix
+        .iter()
+        .filter(|row| match row.first() {
+            Some(Pattern::Literal(l)) => l == lit,
+            Some(Pattern::Wildcard | Pattern::Var(_)) => true,
+            _ => false,
+        })
+        .map(|row| row[1..].to_vec())
+        .collect()
+}
+
+/// Collect the set of literals that appear at the head of column 0.
+fn collect_head_literals(matrix: &PatternMatrix) -> Vec<LiteralPattern> {
+    let mut lits: Vec<LiteralPattern> = Vec::new();
+    for row in matrix {
+        if let Some(Pattern::Literal(l)) = row.first()
+            && !lits.contains(l)
+        {
+            lits.push(l.clone());
+        }
+    }
+    lits
 }
 
 /// Specialize the matrix by constructor `ctor_name` with `arity` parameters.
